@@ -71,7 +71,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, format, *args):
-        pass  # Terminal logs clean rakhne ke liye
+        pass
 
 
 def start_health_server():
@@ -560,7 +560,7 @@ async def cb_handler(client, cb: CallbackQuery):
         user_states[uid] = "WAITING_GROUPS"
         await edit_ui(
             chat_id, msg_id,
-            "<b>JOIN GROUPS</b>\n\nSend group invite links or usernames (one per line):",
+            "<b>JOIN GROUPS</b>\n\nSend group invite links or usernames (space or newline separated):",
             back_kb("back_main")
         )
 
@@ -755,7 +755,7 @@ async def input_handler(client, message: Message):
         await send_ui(chat_id, "<b>Auto-Reply Updated</b>", main_menu_kb())
 
     elif state == "WAITING_GROUPS":
-        links = [line.strip() for line in message.text.splitlines() if line.strip()]
+        links = [link.strip().rstrip(",") for link in message.text.split() if link.strip()]
         user_states.pop(uid, None)
         await send_ui(
             chat_id,
@@ -795,7 +795,12 @@ async def start_userbot(session_string: str):
 
 
 async def auto_join_groups(links: list):
-    for link in links:
+    for raw_link in links:
+        link = raw_link.strip().rstrip("/")
+        # Public link (https://t.me/username) se clean username nikalo
+        if "t.me/" in link and "/+" not in link and "joinchat/" not in link:
+            link = link.split("t.me/")[-1].split("?")[0].strip("/")
+
         for ub in list(active_userbots):
             try:
                 chat = await asyncio.wait_for(ub.join_chat(link), timeout=20)
@@ -806,12 +811,18 @@ async def auto_join_groups(links: list):
                 await send_log(f"<b>Joined Group:</b> {chat.title} (<code>{chat.id}</code>) via <b>{ub.me.first_name}</b>")
                 await asyncio.sleep(5)
             except UserAlreadyParticipant:
-                pass
+                try:
+                    chat = await asyncio.wait_for(ub.get_chat(link), timeout=15)
+                    if chat.id not in data["groups"]:
+                        data["groups"].append(chat.id)
+                        save_data_bg()
+                except Exception:
+                    pass
             except FloodWait as e:
                 inc_stat("floodwaits")
                 await asyncio.sleep(min(e.value, 60))
             except Exception as e:
-                await send_log(f"<b>Join Failed</b> (<code>{link}</code>): <code>{e}</code>")
+                await send_log(f"<b>Join Failed</b> (<code>{raw_link}</code>): <code>{e}</code>")
 
 
 # --- SMOOTH ADS BROADCAST LOOP ---
@@ -893,6 +904,5 @@ async def main():
 
 
 if __name__ == "__main__":
-    # Start Render fake port server in background thread
     threading.Thread(target=start_health_server, daemon=True).start()
     loop.run_until_complete(main())
