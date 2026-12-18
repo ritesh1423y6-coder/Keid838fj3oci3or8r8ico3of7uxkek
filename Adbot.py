@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import threading
 import urllib.request
 import urllib.error
@@ -51,7 +52,7 @@ API_HASH = "80a50d56d73c6e2a6d3174c7d9edadc3"
 MAIN_BOT_TOKEN = "9098043967:AAG-XZheeOkDI2jhWp7zdb35CuGtZH7tN50"
 HELPER_BOT_TOKEN = "9193761409:AAGUSUYN8LLpiupHglsBnaYmUh02xEySDJw"
 
-LOG_CHANNEL_ID = -1005908395982
+LOG_CHANNEL_ID = -1005944561013
 OWNER_IDS = [8798465416, 8686340235]  # Primary Owners (Cannot be removed)
 
 MONGO_URI = os.getenv(
@@ -61,6 +62,7 @@ MONGO_URI = os.getenv(
 # ==========================================
 
 IST = timezone(timedelta(hours=5, minutes=30))
+AD_PHOTO_PATH = "ad_photo.jpg"
 
 
 # --- RENDER FAKE PORT / HEALTH CHECK SERVER ---
@@ -102,8 +104,7 @@ DEFAULT_DATA = {
     "ad": {
         "text": None,
         "photo": None,
-        "buttons": [],
-        "forward_msg_id": None
+        "buttons": []
     },
     "interval": 300,
     "groups": [],
@@ -343,6 +344,39 @@ def build_ad_markup():
     return InlineKeyboardMarkup([[InlineKeyboardButton(b[0], url=b[1])] for b in data["ad"]["buttons"]])
 
 
+def format_ad_text(ad: dict, is_premium: bool) -> str:
+    """
+    Prepares ad text for direct sending:
+    - Keeps Premium Emojis if account is Premium.
+    - Strips <emoji> wrapper to normal fallback emoji if account is NOT Premium.
+    - Appends any configured buttons as clickable HTML links.
+    """
+    text = ad.get("text") or ""
+    if not is_premium and text:
+        text = re.sub(r"<emoji[^>]*>(.*?)</emoji>", r"\1", text)
+
+    buttons = ad.get("buttons") or []
+    if buttons:
+        links_block = "\n".join(f'<b><a href="{b[1]}">{b[0]}</a></b>' for b in buttons)
+        text = f"{text}\n\n{links_block}" if text else links_block
+
+    return text
+
+
+async def ensure_ad_photo() -> str | None:
+    """Ensures ad photo exists locally for direct userbot upload."""
+    file_id = data["ad"].get("photo")
+    if not file_id:
+        return None
+    if os.path.exists(AD_PHOTO_PATH):
+        return AD_PHOTO_PATH
+    try:
+        return await main_bot.download_media(file_id, file_name=AD_PHOTO_PATH)
+    except Exception as e:
+        print(f"Photo download error: {e}")
+        return None
+
+
 async def cleanup_temp_login(uid: int):
     info = login_temp.pop(uid, None)
     if info and info.get("client"):
@@ -498,6 +532,11 @@ async def cb_handler(client, cb: CallbackQuery):
 
     elif action == "rm_media":
         data["ad"]["photo"] = None
+        if os.path.exists(AD_PHOTO_PATH):
+            try:
+                os.remove(AD_PHOTO_PATH)
+            except Exception:
+                pass
         save_data_bg()
         await edit_ui(chat_id, msg_id, "<b>AD BUILDER</b>\n\nConfigure your advertisement content below:", set_ads_kb())
 
@@ -505,7 +544,7 @@ async def cb_handler(client, cb: CallbackQuery):
         user_states[uid] = "WAITING_AD_BTNS"
         await edit_ui(
             chat_id, msg_id,
-            "<b>ADD BUTTONS</b>\n\nSend buttons in the following format (one per line):\n<code>Button Name - https://example.com</code>",
+            "<b>ADD BUTTONS</b>\n\nSend links in the following format (one per line):\n<code>Button Name - https://example.com</code>",
             back_kb("set_ads")
         )
 
@@ -518,40 +557,25 @@ async def cb_handler(client, cb: CallbackQuery):
         ad = data["ad"]
         if not ad["text"] and not ad["photo"]:
             return await send_ui(chat_id, "<b>Please add a message or photo first.</b>", set_ads_kb())
-        markup = build_ad_markup()
+        preview_text = format_ad_text(ad, is_premium=True)
         if ad["photo"]:
             await client.send_photo(
-                chat_id, ad["photo"], caption=ad["text"] or "",
-                parse_mode=enums.ParseMode.HTML, reply_markup=markup
+                chat_id, ad["photo"], caption=preview_text,
+                parse_mode=enums.ParseMode.HTML
             )
         else:
             await client.send_message(
-                chat_id, ad["text"],
-                parse_mode=enums.ParseMode.HTML, reply_markup=markup
+                chat_id, preview_text,
+                parse_mode=enums.ParseMode.HTML,
+                disable_web_page_preview=True
             )
 
     elif action == "save_ad":
         ad = data["ad"]
         if not ad["text"] and not ad["photo"]:
             return await send_ui(chat_id, "<b>Please add a message or photo first.</b>", set_ads_kb())
-
-        markup = build_ad_markup()
-        try:
-            if ad["photo"]:
-                msg = await main_bot.send_photo(
-                    LOG_CHANNEL_ID, ad["photo"], caption=ad["text"] or "",
-                    parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
-            else:
-                msg = await main_bot.send_message(
-                    LOG_CHANNEL_ID, ad["text"],
-                    parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
-            data["ad"]["forward_msg_id"] = msg.id
-            save_data_bg()
-            await edit_ui(chat_id, msg_id, dashboard_text(), main_menu_kb())
-        except Exception as e:
-            await send_ui(chat_id, f"<b>Save Failed:</b> <code>{e}</code>", set_ads_kb())
+        save_data_bg()
+        await edit_ui(chat_id, msg_id, dashboard_text(), main_menu_kb())
 
     elif action == "set_delay":
         user_states[uid] = "WAITING_DELAY"
@@ -611,12 +635,13 @@ async def input_handler(client, message: Message):
             if session_str not in data["sessions"]:
                 data["sessions"].append(session_str)
                 save_data_bg()
+            prem_tag = "Premium" if getattr(ub.me, "is_premium", False) else "Normal"
             await send_ui(
                 chat_id,
-                f"<b>Login Successful</b>\nAccount <b>{ub.me.first_name}</b> is now active.",
+                f"<b>Login Successful</b>\nAccount <b>{ub.me.first_name}</b> ({prem_tag}) is now active.",
                 main_menu_kb()
             )
-            await send_log(f"<b>Account Logged In:</b> {ub.me.first_name} (<code>{ub.me.id}</code>)")
+            await send_log(f"<b>Account Logged In:</b> {ub.me.first_name} ({prem_tag} | <code>{ub.me.id}</code>)")
         except Exception as e:
             await send_ui(chat_id, f"<b>Login Failed:</b> <code>{e}</code>", main_menu_kb())
         user_states.pop(uid, None)
@@ -665,12 +690,13 @@ async def input_handler(client, message: Message):
                 data["sessions"].append(session_str)
                 save_data_bg()
 
+            prem_tag = "Premium" if getattr(ub.me, "is_premium", False) else "Normal"
             await send_ui(
                 chat_id,
-                f"<b>Login Successful</b>\nAccount <b>{ub.me.first_name}</b> is now active and saved.",
+                f"<b>Login Successful</b>\nAccount <b>{ub.me.first_name}</b> ({prem_tag}) is now active and saved.",
                 main_menu_kb()
             )
-            await send_log(f"<b>Account Logged In (Phone):</b> {ub.me.first_name} (<code>{ub.me.id}</code>)")
+            await send_log(f"<b>Account Logged In (Phone):</b> {ub.me.first_name} ({prem_tag} | <code>{ub.me.id}</code>)")
 
         except SessionPasswordNeeded:
             user_states[uid] = "WAITING_2FA"
@@ -704,12 +730,13 @@ async def input_handler(client, message: Message):
                 data["sessions"].append(session_str)
                 save_data_bg()
 
+            prem_tag = "Premium" if getattr(ub.me, "is_premium", False) else "Normal"
             await send_ui(
                 chat_id,
-                f"<b>Login Successful</b>\nAccount <b>{ub.me.first_name}</b> is now active and saved.",
+                f"<b>Login Successful</b>\nAccount <b>{ub.me.first_name}</b> ({prem_tag}) is now active and saved.",
                 main_menu_kb()
             )
-            await send_log(f"<b>Account Logged In (Phone + 2FA):</b> {ub.me.first_name} (<code>{ub.me.id}</code>)")
+            await send_log(f"<b>Account Logged In (Phone + 2FA):</b> {ub.me.first_name} ({prem_tag} | <code>{ub.me.id}</code>)")
 
         except PasswordHashInvalid:
             await send_ui(chat_id, "<b>Incorrect Password.</b> Please try again.", back_kb("login_menu"))
@@ -727,6 +754,10 @@ async def input_handler(client, message: Message):
     elif state == "WAITING_AD_MEDIA":
         if message.photo:
             data["ad"]["photo"] = message.photo.file_id
+            try:
+                await message.download(file_name=AD_PHOTO_PATH)
+            except Exception as e:
+                print(f"Download error: {e}")
             save_data_bg()
             user_states.pop(uid, None)
             await send_ui(chat_id, "<b>Ad Photo Updated</b>", set_ads_kb())
@@ -742,7 +773,7 @@ async def input_handler(client, message: Message):
         data["ad"]["buttons"] = btns
         save_data_bg()
         user_states.pop(uid, None)
-        await send_ui(chat_id, f"<b>{len(btns)} Button(s) Added</b>", set_ads_kb())
+        await send_ui(chat_id, f"<b>{len(btns)} Link(s) Added</b>", set_ads_kb())
 
     elif state == "WAITING_DELAY":
         if message.text.isdigit():
@@ -795,7 +826,6 @@ async def start_userbot(session_string: str):
                 pass
 
     await ub.start()
-    # Warm up peer cache so in_memory userbot recognizes all joined groups & log channel
     try:
         async for _ in ub.get_dialogs():
             pass
@@ -835,22 +865,30 @@ async def auto_join_groups(links: list):
                 await send_log(f"<b>Join Failed</b> (<code>{raw_link}</code>): <code>{e}</code>")
 
 
-# --- SMOOTH ADS BROADCAST LOOP ---
-async def send_ad_via_account(ub: Client, group_id: int, ad: dict):
+# --- DIRECT COPY-PASTE ADS BROADCAST LOOP ---
+async def send_ad_via_account(ub: Client, group_id: int, ad: dict, photo_path: str | None):
+    is_prem = bool(getattr(ub.me, "is_premium", False))
+    ad_text = format_ad_text(ad, is_premium=is_prem)
+
     try:
-        if ad["buttons"] and ad["forward_msg_id"]:
+        if photo_path and os.path.exists(photo_path):
             await asyncio.wait_for(
-                ub.forward_messages(chat_id=group_id, from_chat_id=LOG_CHANNEL_ID, message_ids=ad["forward_msg_id"]),
-                timeout=20
+                ub.send_photo(
+                    chat_id=group_id,
+                    photo=photo_path,
+                    caption=ad_text,
+                    parse_mode=enums.ParseMode.HTML
+                ),
+                timeout=25
             )
-        elif ad["photo"] and ad["forward_msg_id"]:
+        elif ad_text:
             await asyncio.wait_for(
-                ub.copy_message(chat_id=group_id, from_chat_id=LOG_CHANNEL_ID, message_id=ad["forward_msg_id"]),
-                timeout=20
-            )
-        elif ad["text"]:
-            await asyncio.wait_for(
-                ub.send_message(group_id, ad["text"], parse_mode=enums.ParseMode.HTML),
+                ub.send_message(
+                    chat_id=group_id,
+                    text=ad_text,
+                    parse_mode=enums.ParseMode.HTML,
+                    disable_web_page_preview=True
+                ),
                 timeout=20
             )
         else:
@@ -862,26 +900,12 @@ async def send_ad_via_account(ub: Client, group_id: int, ad: dict):
         inc_stat("floodwaits")
         await send_log(f"<b>FloodWait:</b> <code>{e.value}s</code> on <b>{ub.me.first_name}</b>")
         await asyncio.sleep(min(e.value, 60))
-    except (ChannelPrivate, ChatWriteForbidden, UserBannedInChannel, PeerIdInvalid) as e:
+    except (ChannelPrivate, ChatWriteForbidden, UserBannedInChannel, PeerIdInvalid, ChannelInvalid) as e:
         inc_stat("failed")
         if group_id in data["groups"]:
             data["groups"].remove(group_id)
             save_data_bg()
         await send_log(f"<b>Removed Dead Group:</b> <code>{group_id}</code> (<code>{e}</code>)")
-    except ChannelInvalid as e:
-        inc_stat("failed")
-        # Verify whether the target group itself is invalid (and not the log channel)
-        try:
-            await ub.get_chat(group_id)
-            await send_log(
-                f"<b>Log Channel Access Error</b> (<code>{group_id}</code>): "
-                f"Make sure <b>{ub.me.first_name}</b> is joined in Log Channel (<code>{LOG_CHANNEL_ID}</code>)."
-            )
-        except Exception:
-            if group_id in data["groups"]:
-                data["groups"].remove(group_id)
-                save_data_bg()
-            await send_log(f"<b>Removed Invalid Group:</b> <code>{group_id}</code> (<code>{e}</code>)")
     except Exception as e:
         inc_stat("failed")
         await send_log(f"<b>Broadcast Error</b> (<code>{group_id}</code>): <code>{e}</code>")
@@ -891,13 +915,14 @@ async def run_ads_loop():
     while data["is_running"]:
         try:
             ad = data["ad"]
+            photo_path = await ensure_ad_photo()
             for group_id in list(data["groups"]):
                 if not data["is_running"]:
                     break
                 for ub in list(active_userbots):
                     if not data["is_running"]:
                         break
-                    await send_ad_via_account(ub, group_id, ad)
+                    await send_ad_via_account(ub, group_id, ad, photo_path)
                     await asyncio.sleep(2.5)
             await asyncio.sleep(max(data["interval"], 10))
         except asyncio.CancelledError:
@@ -915,6 +940,9 @@ async def main():
 
     me = await main_bot.get_me()
     print(f"Main Bot Started: @{me.username}")
+
+    # Re-download ad photo on startup if needed
+    await ensure_ad_photo()
 
     for sess in list(data["sessions"]):
         try:
