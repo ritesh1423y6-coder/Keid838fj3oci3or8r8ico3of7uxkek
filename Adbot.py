@@ -31,6 +31,11 @@ from pyrogram.errors import (
     PhoneCodeExpired,
     PasswordHashInvalid,
     PhoneNumberInvalid,
+    ChannelInvalid,
+    ChannelPrivate,
+    ChatWriteForbidden,
+    UserBannedInChannel,
+    PeerIdInvalid,
 )
 
 # Fix Pyrogram Peer ID Invalid bug for new channels
@@ -790,6 +795,12 @@ async def start_userbot(session_string: str):
                 pass
 
     await ub.start()
+    # Warm up peer cache so in_memory userbot recognizes all joined groups & log channel
+    try:
+        async for _ in ub.get_dialogs():
+            pass
+    except Exception:
+        pass
     active_userbots.append(ub)
     return ub
 
@@ -797,7 +808,6 @@ async def start_userbot(session_string: str):
 async def auto_join_groups(links: list):
     for raw_link in links:
         link = raw_link.strip().rstrip("/")
-        # Public link (https://t.me/username) se clean username nikalo
         if "t.me/" in link and "/+" not in link and "joinchat/" not in link:
             link = link.split("t.me/")[-1].split("?")[0].strip("/")
 
@@ -852,6 +862,26 @@ async def send_ad_via_account(ub: Client, group_id: int, ad: dict):
         inc_stat("floodwaits")
         await send_log(f"<b>FloodWait:</b> <code>{e.value}s</code> on <b>{ub.me.first_name}</b>")
         await asyncio.sleep(min(e.value, 60))
+    except (ChannelPrivate, ChatWriteForbidden, UserBannedInChannel, PeerIdInvalid) as e:
+        inc_stat("failed")
+        if group_id in data["groups"]:
+            data["groups"].remove(group_id)
+            save_data_bg()
+        await send_log(f"<b>Removed Dead Group:</b> <code>{group_id}</code> (<code>{e}</code>)")
+    except ChannelInvalid as e:
+        inc_stat("failed")
+        # Verify whether the target group itself is invalid (and not the log channel)
+        try:
+            await ub.get_chat(group_id)
+            await send_log(
+                f"<b>Log Channel Access Error</b> (<code>{group_id}</code>): "
+                f"Make sure <b>{ub.me.first_name}</b> is joined in Log Channel (<code>{LOG_CHANNEL_ID}</code>)."
+            )
+        except Exception:
+            if group_id in data["groups"]:
+                data["groups"].remove(group_id)
+                save_data_bg()
+            await send_log(f"<b>Removed Invalid Group:</b> <code>{group_id}</code> (<code>{e}</code>)")
     except Exception as e:
         inc_stat("failed")
         await send_log(f"<b>Broadcast Error</b> (<code>{group_id}</code>): <code>{e}</code>")
